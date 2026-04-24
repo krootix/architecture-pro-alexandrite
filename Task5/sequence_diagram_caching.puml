@@ -1,0 +1,80 @@
+@startuml
+' https://plantuml.com/sequence-diagram
+
+title Кеширование в MES: чтение дашборда и запись статуса заказа
+
+actor "Оператор" as Operator
+participant "MES Frontend\n(React)" as Frontend
+participant "MES API\n(C#)" as MES_API
+participant "Redis\n(Кэш)" as Redis
+database "PostgreSQL\n(MES DB)" as DB
+
+== Чтение списка заказов (дашборд) ==
+
+Operator -> Frontend: GET /dashboard
+activate Frontend
+
+Frontend -> MES_API: GET /api/orders/new
+activate MES_API
+
+MES_API -> Redis: GET dashboard:new_orders
+activate Redis
+
+alt Кэш HIT
+    Redis --> MES_API: возвращает заказы
+    MES_API --> Frontend: 200 OK (cached)
+    Frontend --> Operator: отображение списка
+else Кэш MISS
+    Redis --> MES_API: null (промах)
+
+    MES_API -> DB: SELECT * FROM orders\nWHERE status='NEW'\nORDER BY created_at DESC\nLIMIT 20
+    activate DB
+    DB --> MES_API: 20 заказов
+    deactivate DB
+
+    MES_API -> Redis: SETEX dashboard:new_orders\nTTL=30s
+    MES_API --> Frontend: 200 OK (from DB)
+    Frontend --> Operator: отображение списка
+end
+deactivate Redis
+deactivate MES_API
+deactivate Frontend
+
+== Изменение статуса заказа (запись + инвалидация) ==
+
+Operator -> Frontend: нажатие "Взять заказ"
+activate Frontend
+
+Frontend -> MES_API: PATCH /api/orders/123/status\n{"status":"IN_PROGRESS"}
+activate MES_API
+
+MES_API -> DB: BEGIN TRANSACTION
+activate DB
+
+MES_API -> DB: UPDATE orders\nSET status='IN_PROGRESS',\noperator_id='op_42'\nWHERE id=123
+DB --> MES_API: OK
+
+MES_API -> DB: COMMIT
+DB --> MES_API: OK
+deactivate DB
+
+MES_API -> Redis: DEL dashboard:new_orders
+activate Redis
+Redis --> MES_API: OK
+deactivate Redis
+
+MES_API --> Frontend: 200 OK
+deactivate MES_API
+
+Frontend --> Operator: обновление UI
+deactivate Frontend
+
+note right of Redis
+  Инвалидация кэша:
+  - Удаляем ключ dashboard:new_orders
+  - Следующий запрос
+    вызовет чтение из БД
+    и перезаполнение кэша
+end note
+
+@enduml
